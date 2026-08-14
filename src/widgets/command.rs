@@ -1,10 +1,10 @@
 use kdl::{KdlDocument, KdlError};
 use lazy_static::lazy_static;
 use std::{
-    collections::BTreeMap,
-    fs::{File, remove_file},
+    collections::{BTreeMap, BTreeSet},
     ops::Sub,
-    path::{Path, PathBuf},
+    path::PathBuf,
+    sync::{Arc, Mutex},
 };
 
 use chrono::{DateTime, Duration, Local};
@@ -55,13 +55,50 @@ pub struct CommandResult {
 pub struct CommandWidget {
     config: BTreeMap<String, CommandConfig>,
     zj_conf: BTreeMap<String, String>,
+    run_tracker: CommandRunTracker,
+}
+
+#[derive(Clone, Default)]
+pub struct CommandRunTracker {
+    in_flight: Arc<Mutex<BTreeSet<String>>>,
+}
+
+impl CommandRunTracker {
+    fn try_start(&self, name: &str) -> bool {
+        self.in_flight
+            .lock()
+            .expect("command run tracker mutex poisoned")
+            .insert(name.to_owned())
+    }
+
+    pub fn finish(&self, name: &str) {
+        self.in_flight
+            .lock()
+            .expect("command run tracker mutex poisoned")
+            .remove(name);
+    }
+
+    pub fn is_in_flight(&self, name: &str) -> bool {
+        self.in_flight
+            .lock()
+            .expect("command run tracker mutex poisoned")
+            .contains(name)
+    }
 }
 
 impl CommandWidget {
     pub fn new(config: &BTreeMap<String, String>) -> Self {
+        Self::with_run_tracker(config, CommandRunTracker::default())
+    }
+
+    pub fn with_run_tracker(
+        config: &BTreeMap<String, String>,
+        run_tracker: CommandRunTracker,
+    ) -> Self {
         Self {
             config: parse_config(config),
             zj_conf: config.clone(),
+            run_tracker,
         }
     }
 }
@@ -75,7 +112,7 @@ impl Widget for CommandWidget {
             }
         };
 
-        run_command_if_needed(command_config.clone(), name, state);
+        run_command_if_needed(command_config.clone(), name, state, &self.run_tracker);
 
         let command_result = match state.command_results.get(name) {
             Some(cr) => cr,
@@ -175,15 +212,20 @@ fn render_dynamic_formatted_content(content: &str, config: &BTreeMap<String, Str
         .join("")
 }
 
-#[tracing::instrument(skip(command_config, state))]
-fn run_command_if_needed(command_config: CommandConfig, name: &str, state: &ZellijState) -> bool {
+#[tracing::instrument(skip(command_config, state, run_tracker))]
+fn run_command_if_needed(
+    command_config: CommandConfig,
+    name: &str,
+    state: &ZellijState,
+    run_tracker: &CommandRunTracker,
+) -> bool {
     let got_result = state.command_results.contains_key(name);
     if got_result && command_config.interval == 0 {
         return false;
     }
 
     let ts = Local::now();
-    let last_run = get_timestamp_from_event_or_default(name, state, command_config.interval);
+    let last_run = get_timestamp_from_event_or_default(name, state);
 
     if ts.timestamp() - last_run.timestamp() >= command_config.interval {
         let cwd = if command_config.follow_focus_cwd {
@@ -194,6 +236,10 @@ fn run_command_if_needed(command_config: CommandConfig, name: &str, state: &Zell
         } else {
             command_config.cwd.clone()
         };
+
+        if !run_tracker.try_start(name) {
+            return false;
+        }
 
         let mut context = BTreeMap::new();
         context.insert("name".to_owned(), name.to_owned());
@@ -360,17 +406,9 @@ fn get_env_vars(doc: KdlDocument) -> BTreeMap<String, String> {
     output
 }
 
-fn get_timestamp_from_event_or_default(
-    name: &str,
-    state: &ZellijState,
-    interval: i64,
-) -> DateTime<Local> {
+fn get_timestamp_from_event_or_default(name: &str, state: &ZellijState) -> DateTime<Local> {
     let command_result = state.command_results.get(name);
     if command_result.is_none() {
-        if lock(name, state.clone()) {
-            return Local::now();
-        }
-
         return Sub::<Duration>::sub(Local::now(), Duration::try_days(1).unwrap());
     }
     let command_result = command_result.unwrap();
@@ -381,33 +419,9 @@ fn get_timestamp_from_event_or_default(
     }
     let ts_context = ts_context.unwrap();
 
-    if Local::now().timestamp() - state.start_time.timestamp() < interval {
-        release_command_lock(state, name);
-    }
-
     match DateTime::parse_from_str(ts_context, TIMESTAMP_FORMAT) {
         Ok(ts) => ts.into(),
         Err(_) => Sub::<Duration>::sub(Local::now(), Duration::try_days(1).unwrap()),
-    }
-}
-
-fn lock(name: &str, state: ZellijState) -> bool {
-    let path = format!("/tmp/{}.{}.lock", state.plugin_uuid, name);
-
-    if !Path::new(&path).exists() {
-        let _ = File::create(path);
-
-        return false;
-    }
-
-    true
-}
-
-pub fn release_command_lock(state: &ZellijState, name: &str) {
-    let path = format!("/tmp/{}.{}.lock", state.plugin_uuid, name);
-
-    if Path::new(&path).exists() {
-        let _ = remove_file(path);
     }
 }
 
@@ -511,50 +525,88 @@ mod test {
     }
 
     #[test]
-    pub fn test_release_command_lock_allows_rerun_without_result() {
+    pub fn test_in_flight_tracker_prevents_concurrent_runs() {
         let state = ZellijState {
-            plugin_uuid: "release_command_lock_test".to_owned(),
+            command_results: BTreeMap::from([(
+                "test".to_owned(),
+                CommandResult {
+                    context: BTreeMap::from([("timestamp".to_owned(), "0".to_owned())]),
+                    ..CommandResult::default()
+                },
+            )]),
             ..ZellijState::default()
         };
+        let run_tracker = CommandRunTracker::default();
         let command_config = CommandConfig {
             command: "echo test".to_owned(),
             format: Vec::new(),
             env: None,
             cwd: None,
             follow_focus_cwd: false,
-            interval: 5,
+            interval: 1,
             render_mode: RenderMode::Static,
             click_action: "".to_owned(),
             hide_on_empty_stdout: false,
         };
 
-        release_command_lock(&state, "test_release");
-
         assert!(run_command_if_needed(
             command_config.clone(),
-            "test_release",
-            &state
+            "test",
+            &state,
+            &run_tracker,
         ));
-        assert!(!run_command_if_needed(
-            command_config.clone(),
-            "test_release",
-            &state
-        ));
+        for _ in 0..10 {
+            assert!(!run_command_if_needed(
+                command_config.clone(),
+                "test",
+                &state,
+                &run_tracker,
+            ));
+        }
 
-        release_command_lock(&state, "test_release");
+        run_tracker.finish("test");
 
         assert!(run_command_if_needed(
             command_config,
-            "test_release",
-            &state
+            "test",
+            &state,
+            &run_tracker,
         ));
+    }
 
-        release_command_lock(&state, "test_release");
+    #[test]
+    pub fn test_in_flight_tracker_prevents_duplicate_run_once_commands() {
+        let state = ZellijState::default();
+        let run_tracker = CommandRunTracker::default();
+        let command_config = CommandConfig {
+            command: "echo test".to_owned(),
+            format: Vec::new(),
+            env: None,
+            cwd: None,
+            follow_focus_cwd: false,
+            interval: 0,
+            render_mode: RenderMode::Static,
+            click_action: "".to_owned(),
+            hide_on_empty_stdout: false,
+        };
+
+        assert!(run_command_if_needed(
+            command_config.clone(),
+            "test",
+            &state,
+            &run_tracker,
+        ));
+        assert!(!run_command_if_needed(
+            command_config,
+            "test",
+            &state,
+            &run_tracker,
+        ));
     }
 
     #[rstest]
     // no result, interval 1 second
-    #[case(1, &ZellijState{ plugin_uuid: "test_command_result_1".to_owned(), ..Default::default() }, true)]
+    #[case(1, &ZellijState::default(), true)]
     // only run once without a result
     #[case(0, &ZellijState::default(), true)]
     // do not run with run once and result
@@ -592,6 +644,7 @@ mod test {
         #[case] state: &ZellijState,
         #[case] expected: bool,
     ) {
+        let run_tracker = CommandRunTracker::default();
         let res = run_command_if_needed(
             CommandConfig {
                 command: "echo test".to_owned(),
@@ -606,9 +659,8 @@ mod test {
             },
             "test",
             state,
+            &run_tracker,
         );
         assert_eq!(res, expected);
-
-        release_command_lock(&state, "test");
     }
 }

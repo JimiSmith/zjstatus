@@ -1,14 +1,12 @@
 use zellij_tile::prelude::*;
 
-use chrono::Local;
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
-use uuid::Uuid;
 
 use zjstatus::{
     config::{self, ModuleConfig, UpdateEventMask, ZellijState},
     frames, pipe,
     widgets::{
-        command::{CommandResult, CommandWidget},
+        command::{CommandResult, CommandRunTracker, CommandWidget},
         datetime::DateTimeWidget,
         mode::ModeWidget,
         notification::NotificationWidget,
@@ -31,6 +29,7 @@ struct State {
     userspace_configuration: BTreeMap<String, String>,
     module_config: config::ModuleConfig,
     widget_map: BTreeMap<String, Arc<dyn Widget>>,
+    command_run_tracker: CommandRunTracker,
     focus_cwd_commands: Vec<String>,
     err: Option<anyhow::Error>,
 }
@@ -89,24 +88,21 @@ impl ZellijPlugin for State {
                 return;
             }
         };
-        self.widget_map = register_widgets(&configuration);
+        self.command_run_tracker = CommandRunTracker::default();
+        self.widget_map = register_widgets(&configuration, self.command_run_tracker.clone());
         self.focus_cwd_commands =
             zjstatus::widgets::command::focus_cwd_command_names(&configuration);
         self.userspace_configuration = configuration;
         self.pending_events = Vec::new();
         self.got_permissions = false;
-        let uid = Uuid::new_v4();
-
         self.state = ZellijState {
             cols: 0,
             command_results: BTreeMap::new(),
             pipe_results: BTreeMap::new(),
             mode: ModeInfo::default(),
             panes: PaneManifest::default(),
-            plugin_uuid: uid.to_string(),
             tabs: Vec::new(),
             sessions: Vec::new(),
-            start_time: Local::now(),
             cache_mask: 0,
             incoming_notification: None,
             focused_pane_id: None,
@@ -232,7 +228,6 @@ impl State {
     fn invalidate_focus_cwd_commands(&mut self) {
         for name in &self.focus_cwd_commands {
             pipe::invalidate_command_result(&mut self.state, name);
-            zjstatus::widgets::command::release_command_lock(&self.state, name);
         }
     }
 
@@ -312,6 +307,8 @@ impl State {
                 self.state.cache_mask = UpdateEventMask::Command as u8;
 
                 if let Some(name) = context.get("name") {
+                    self.command_run_tracker.finish(name);
+
                     if self.focus_cwd_commands.iter().any(|n| n == name)
                         && context.get("cwd").map(PathBuf::from) != self.state.focused_pane_cwd
                     {
@@ -388,12 +385,18 @@ impl State {
     }
 }
 
-fn register_widgets(configuration: &BTreeMap<String, String>) -> BTreeMap<String, Arc<dyn Widget>> {
+fn register_widgets(
+    configuration: &BTreeMap<String, String>,
+    command_run_tracker: CommandRunTracker,
+) -> BTreeMap<String, Arc<dyn Widget>> {
     let mut widget_map = BTreeMap::<String, Arc<dyn Widget>>::new();
 
     widget_map.insert(
         "command".to_owned(),
-        Arc::new(CommandWidget::new(configuration)),
+        Arc::new(CommandWidget::with_run_tracker(
+            configuration,
+            command_run_tracker,
+        )),
     );
     widget_map.insert(
         "datetime".to_owned(),
@@ -423,6 +426,7 @@ fn register_widgets(configuration: &BTreeMap<String, String>) -> BTreeMap<String
 #[cfg(test)]
 mod test {
     use super::*;
+    use chrono::Local;
 
     #[test]
     fn set_focused_pane_cwd_only_invalidates_on_change() {
@@ -459,5 +463,55 @@ mod test {
             state.state.command_results["command_branch"].context["timestamp"],
             original_timestamp
         );
+    }
+
+    #[test]
+    fn stale_command_result_releases_in_flight_command() {
+        let run_tracker = CommandRunTracker::default();
+        let config = BTreeMap::from([
+            (
+                "command_branch_command".to_owned(),
+                "echo branch".to_owned(),
+            ),
+            (
+                "command_branch_cwd".to_owned(),
+                "{focused_pane_cwd}".to_owned(),
+            ),
+            ("command_branch_interval".to_owned(), "1".to_owned()),
+        ]);
+        let widget = CommandWidget::with_run_tracker(&config, run_tracker.clone());
+        let zellij_state = ZellijState {
+            command_results: BTreeMap::from([(
+                "command_branch".to_owned(),
+                CommandResult {
+                    context: BTreeMap::from([("timestamp".to_owned(), "0".to_owned())]),
+                    ..CommandResult::default()
+                },
+            )]),
+            focused_pane_cwd: Some(PathBuf::from("/new")),
+            ..ZellijState::default()
+        };
+
+        widget.process("command_branch", &zellij_state);
+        assert!(run_tracker.is_in_flight("command_branch"));
+
+        let mut state = State {
+            state: zellij_state,
+            command_run_tracker: run_tracker.clone(),
+            focus_cwd_commands: vec!["command_branch".to_owned()],
+            ..State::default()
+        };
+        let context = BTreeMap::from([
+            ("name".to_owned(), "command_branch".to_owned()),
+            ("cwd".to_owned(), "/old".to_owned()),
+        ]);
+
+        assert!(!state.handle_event(Event::RunCommandResult(
+            Some(0),
+            Vec::new(),
+            Vec::new(),
+            context,
+        )));
+        assert!(!run_tracker.is_in_flight("command_branch"));
     }
 }
